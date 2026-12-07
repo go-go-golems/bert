@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""bert-dump — read, decode and archive the platform's BERT error record.
+
+The ACPI BERT table holds no error: it holds a pointer (physical address and
+length). The firmware writes an error record into that region and the kernel
+reads it on the next boot. Two encodings occur in practice:
+
+  * an ACPI/HEST generic error status block: 20-byte header, then N entries of
+    64-byte header plus an OEM payload (this machine's Dec 2026 record);
+  * a UEFI CPER: 128-byte header, then N 72-byte section descriptors.
+
+This tool reads the BERT table, dumps the region through /dev/mem, decodes
+whichever form is present, prints the OEM payload, and archives everything.
+
+Usage:
+  sudo bert-dump                 # dump now, decode, archive under /var/log/bert
+  sudo bert-dump --dir /tmp/bert # archive elsewhere
+  bert-dump --file cper.bin      # decode an already-dumped region (no root)
+  bert-dump --selftest           # verify both decoders on synthetic records
+
+Exit codes: 0 ok, 1 decode/IO problem, 2 usage.
+"""
+
+import os
+import struct
+import sys
+import time
+import uuid
+
+BERT_TABLE = "/sys/firmware/acpi/tables/BERT"
+
+SEVERITY = {0: "recoverable", 1: "fatal", 2: "corrected", 3: "informational"}
+
+SECTION_TYPES = {
+    "9876ccad-47b4-4bdb-b65e-16f193c4f3db": "Processor Generic",
+    "dc3ea0b0-a144-4797-b95b-53fa242b6e1d": "IA32/X64 Processor (machine check)",
+    "a5bc1114-6f64-4ede-b863-3e83ed7c83b1": "Platform Memory",
+    "d995e954-bbc1-430f-ad91-b44dcb3c6f35": "PCIe",
+    "81212a96-09ed-4996-9471-8d729c8e69ed": "Firmware Error Record Reference",
+    "2dce8bb1-bdd7-450e-b9ad-9cf4ebd4f890": "IA32/X64 Processor (context)",
+    "c5753963-3b84-4095-bf78-eddad3f9c9dd": "PCIe (device)",
+    "eb5e4685-ca66-4769-b6a2-26068b001326": "Firmware Error Record (OEM)",
+    "61ec04fc-48e6-d813-25c9-8d73aad475a8": "Platform Memory 2",
+}
+
+PROC_ERR_TYPE = {
+    0: "unknown", 1: "cache", 2: "TLB", 3: "bus",
+    4: "micro-architectural", 5: "microcode", 6: "external",
+}
+
+HEST_HDR = 20          # generic error status block header
+HEST_ENTRY = 64        # generic error data entry header
+CPER_HDR = 128
+CPER_SECTION = 72
+
+
+def hexdump(buf, limit=128):
+    out = []
+    for off in range(0, min(len(buf), limit), 16):
+        chunk = buf[off:off + 16]
+        hexpart = " ".join(f"{b:02x}" for b in chunk)
+        text = "".join(chr(b) if 32 <= b < 127 else "." for b in chunk)
+        out.append(f"    {off:04x}  {hexpart:<47}  {text}")
+    if len(buf) > limit:
+        out.append(f"    … {len(buf) - limit} more bytes (see cper.bin)")
+    return "\n".join(out)
+
+
+def ascii_runs(buf, minimum=4, want=24):
+    runs, cur, start = [], bytearray(), 0
+    for i, b in enumerate(buf):
+        if 32 <= b < 127:
+            if not cur:
+                start = i
+            cur.append(b)
+        else:
+            if len(cur) >= minimum:
+                runs.append((start, cur.decode("ascii")))
+            cur = bytearray()
+    if len(cur) >= minimum:
+        runs.append((start, cur.decode("ascii")))
+    return runs[:want]
+
+
+def parse_bert_table(t):
+    if t[0:4] != b"BERT" or len(t) < 48:
+        raise ValueError("not a BERT table")
+    return {
+        "table_length": struct.unpack_from("<I", t, 4)[0],
+        "oem_id": t[0x0A:0x10].decode("ascii", "replace").rstrip("\0"),
+        "oem_table_id": t[0x10:0x18].decode("ascii", "replace").rstrip("\0"),
+        "region_length": struct.unpack_from("<I", t, 0x24)[0],
+        "region_address": struct.unpack_from("<Q", t, 0x28)[0],
+    }
+
+
+def dump_region(addr, length):
+    with open("/dev/mem", "rb", buffering=0) as f:
+        f.seek(addr)
+        data = f.read(length)
+    if len(data) != length:
+        raise IOError(f"short read: {len(data)} of {length} bytes")
+    return data
+
+
+def looks_like_hest(buf):
+    if len(buf) < HEST_HDR + HEST_ENTRY:
+        return False
+    data_len = struct.unpack_from("<I", buf, 12)[0]
+    return 0 < data_len <= len(buf) - HEST_HDR
+
+
+def parse_hest(buf):
+    block_status, raw_off, raw_len, data_len, block_sev = struct.unpack_from("<IIIII", buf, 0)
+    header = {
+        "form": "ACPI/HEST generic error status block",
+        "block_status": block_status,
+        "raw_data_offset": raw_off,
+        "raw_data_length": raw_len,
+        "data_length": data_len,
+        "severity": block_sev,
+    }
+    sections, off, idx = [], HEST_HDR, 0
+    end = min(len(buf), HEST_HDR + data_len)
+    while off + HEST_ENTRY <= end:
+        guid = uuid.UUID(bytes_le=buf[off:off + 16])
+        sev, = struct.unpack_from("<I", buf, off + 16)
+        rev, = struct.unpack_from("<H", buf, off + 20)
+        valid, flags = buf[off + 22], buf[off + 23]
+        payload_len, = struct.unpack_from("<I", buf, off + 24)
+        fru_id = uuid.UUID(bytes_le=buf[off + 28:off + 44])
+        fru = buf[off + 44:off + 64].split(b"\0")[0].decode("ascii", "replace")
+        body = buf[off + HEST_ENTRY:off + HEST_ENTRY + payload_len]
+        if not payload_len or len(body) != payload_len:
+            break
+        sections.append({
+            "index": idx, "offset": off + HEST_ENTRY, "length": payload_len,
+            "guid": str(guid), "name": SECTION_TYPES.get(str(guid), "unrecognised section type"),
+            "severity": sev, "revision": rev, "validation_bits": valid, "flags": flags,
+            "fru_id": fru_id, "fru": fru, "body": body,
+        })
+        off += HEST_ENTRY + payload_len
+        idx += 1
+        if idx >= 16:
+            break
+    return header, sections
+
+
+def parse_cper(buf):
+    if buf[0:4] != b"CPER":
+        raise ValueError("no CPER signature")
+    revision, = struct.unpack_from("<H", buf, 4)
+    section_count, = struct.unpack_from("<H", buf, 10)
+    severity, = struct.unpack_from("<I", buf, 12)
+    validation, = struct.unpack_from("<I", buf, 16)
+    record_len, = struct.unpack_from("<I", buf, 20)
+    header = {
+        "form": "UEFI CPER",
+        "revision": revision,
+        "section_count": section_count,
+        "severity": severity,
+        "validation_bits": validation,
+        "record_length": record_len,
+        "timestamp_raw": buf[24:32],
+        "platform_id": uuid.UUID(bytes_le=buf[32:48]),
+        "partition_id": uuid.UUID(bytes_le=buf[48:64]),
+        "creator_id": uuid.UUID(bytes_le=buf[64:80]),
+        "notification": uuid.UUID(bytes_le=buf[80:96]),
+        "record_id": struct.unpack_from("<Q", buf, 96)[0],
+        "flags": struct.unpack_from("<I", buf, 104)[0],
+    }
+    sections, off = [], CPER_HDR
+    for i in range(section_count):
+        if off + CPER_SECTION > len(buf):
+            raise ValueError(f"section descriptor {i} runs past the region end")
+        sec_off, sec_len = struct.unpack_from("<II", buf, off)
+        sev, = struct.unpack_from("<I", buf, off + 48)
+        guid = uuid.UUID(bytes_le=buf[off + 16:off + 32])
+        fru = buf[off + 52:off + 72].split(b"\0")[0].decode("ascii", "replace")
+        sections.append({
+            "index": i, "offset": sec_off, "length": sec_len, "guid": str(guid),
+            "name": SECTION_TYPES.get(str(guid), "unrecognised section type"),
+            "severity": sev, "fru": fru, "body": buf[sec_off:sec_off + sec_len],
+        })
+        off += CPER_SECTION
+    return header, sections
+
+
+def report(bert, header, sections, source, region):
+    L = []
+    add = L.append
+    add(f"source            : {source}")
+    add(f"captured at       : {time.strftime('%Y-%m-%d %H:%M:%S %Z')}")
+    add(f"region            : {len(region)} bytes at 0x{bert['region_address']:x}")
+    if bert.get("oem_id"):
+        add(f"BERT oem/table id : {bert['oem_id']} / {bert['oem_table_id']}")
+    if bert.get("table_length"):
+        add(f"BERT table length : {bert['table_length']} bytes")
+    add("")
+    add("error record header")
+    for k, v in header.items():
+        if k == "form":
+            add(f"  form            : {v}")
+        elif k == "severity":
+            add(f"  error severity  : {v} ({SEVERITY.get(v, 'reserved value')})")
+        elif k == "timestamp_raw":
+            add(f"  timestamp       : {'not set' if not any(v) else v.hex() + ' (firmware encoding)'}")
+        else:
+            extra = ""
+            if k == "block_status":
+                bits = []
+                if v & 1:
+                    bits.append("uncorrectable valid")
+                if v & 2:
+                    bits.append("correctable valid")
+                extra = f"  [{', '.join(bits) or 'no validity bits'}]"
+            if isinstance(v, int) and k in ("raw_data_offset", "raw_data_length", "data_length", "record_length"):
+                extra = f" ({v} bytes)"
+            if isinstance(v, int) and k in ("flags", "validation_bits"):
+                extra = f" (0x{v:08x})"
+            add(f"  {k:<16}: {v}{extra}")
+    add("")
+    if not sections:
+        add("no decodable sections inside the record")
+        add("")
+        add("raw region:")
+        add(hexdump(region, 256))
+        return "\n".join(L)
+
+    for s in sections:
+        add(f"section {s['index']}")
+        add(f"  type            : {s['name']}")
+        add(f"  type guid       : {s['guid']}")
+        add(f"  offset / length : {s['offset']} / {s['length']} bytes")
+        add(f"  section severity: {s['severity']} ({SEVERITY.get(s['severity'], 'reserved value')})")
+        if "revision" in s:
+            add(f"  revision        : 0x{s['revision']:04x}")
+            add(f"  validation/flags: {s['validation_bits']} / {s['flags']}")
+        if "fru_id" in s and s["fru_id"].int:
+            add(f"  fru id          : {s['fru_id']}")
+        if s["fru"]:
+            add(f"  fru text        : {s['fru']!r}")
+        b = s["body"]
+        if s["guid"] == "dc3ea0b0-a144-4797-b95b-53fa242b6e1d" and len(b) > 16:
+            etype = b[2]
+            brand = b[16:144].split(b"\0")[0].decode("ascii", "replace").strip()
+            add(f"  processor error : {etype} ({PROC_ERR_TYPE.get(etype, 'other')})")
+            if brand:
+                add(f"  cpu brand       : {brand}")
+        add(f"  payload ({len(b)} bytes, first 128):")
+        add(hexdump(b, 128))
+        runs = ascii_runs(b)
+        if runs:
+            add("  ascii runs in payload:")
+            for off, text in runs:
+                add(f"    +0x{off:04x}  {text!r}")
+        add("")
+    return "\n".join(L)
+
+
+def selftest():
+    # HEST form, mirroring this machine's real record layout.
+    hest = bytearray(3300)
+    struct.pack_into("<I", hest, 12, 3300 - HEST_HDR)
+    struct.pack_into("<I", hest, 16, 1)
+    hest[20:36] = uuid.UUID("81212a96-09ed-4996-9471-8d729c8e69ed").bytes_le
+    struct.pack_into("<I", hest, 36, 1)
+    struct.pack_into("<H", hest, 40, 0x0300)
+    struct.pack_into("<I", hest, 44, 2592)
+    hest[84:92] = b"\x01\x00FW-ERR"
+    h, s = parse_hest(bytes(hest))
+    assert h["severity"] == 1 and h["data_length"] == 3280, h
+    assert len(s) == 1 and s[0]["length"] == 2592, s
+    assert s[0]["name"] == "Firmware Error Record Reference"
+
+    # CPER form.
+    buf = bytearray(3300)
+    buf[0:4] = b"CPER"
+    struct.pack_into("<H", buf, 4, 0x0210)
+    struct.pack_into("<H", buf, 10, 1)
+    struct.pack_into("<I", buf, 12, 1)
+    struct.pack_into("<I", buf, 20, 3300)
+    struct.pack_into("<II", buf, 128, 200, 400)
+    buf[144:160] = uuid.UUID("dc3ea0b0-a144-4797-b95b-53fa242b6e1d").bytes_le
+    struct.pack_into("<I", buf, 128 + 48, 1)
+    buf[202] = 5
+    buf[216:240] = b"11th Gen Intel(R) Core(TM)"
+    h2, s2 = parse_cper(bytes(buf))
+    assert h2["severity"] == 1 and s2[0]["name"].startswith("IA32/X64")
+
+    print(report({"oem_id": "SELFTEST", "oem_table_id": "T", "table_length": 48,
+                  "region_length": 3300, "region_address": 0x45165018},
+                 h, s, "synthetic HEST", bytes(hest)))
+    print("\nselftest: OK (HEST and CPER decoders)")
+
+
+def main(argv):
+    outdir, source_file = "/var/log/bert", None
+    for i, a in enumerate(argv):
+        if a == "--selftest":
+            selftest()
+            return 0
+        if a == "--file":
+            source_file = argv[i + 1]
+        if a == "--dir":
+            outdir = argv[i + 1]
+        if a in ("-h", "--help"):
+            print(__doc__)
+            return 0
+
+    bert = {}
+    if source_file:
+        data = open(source_file, "rb").read()
+        bert = {"region_length": len(data), "region_address": 0}
+        source = source_file
+    else:
+        try:
+            bert = parse_bert_table(open(BERT_TABLE, "rb").read())
+        except OSError as e:
+            print(f"cannot read {BERT_TABLE}: {e}\nre-run with sudo", file=sys.stderr)
+            return 1
+        if bert["region_length"] == 0:
+            print("BERT contains no error region pointer (length 0).", file=sys.stderr)
+            return 1
+        try:
+            data = dump_region(bert["region_address"], bert["region_length"])
+        except OSError as e:
+            print(f"cannot read physical memory at 0x{bert['region_address']:x}: {e}",
+                  file=sys.stderr)
+            print("With CONFIG_STRICT_DEVMEM=y, pages that are not System RAM are normally\n"
+                  "readable; if this is EPERM, boot once with iomem=relaxed.", file=sys.stderr)
+            return 1
+        source = f"/dev/mem @ 0x{bert['region_address']:x}"
+
+    # Archive first: a partial decode must never cost the raw bytes.
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+    path = None
+    if not source_file:        # decoding a saved dump needs no archive
+        try:
+            path = os.path.join(outdir, stamp)
+            os.makedirs(path, exist_ok=True)
+            with open(os.path.join(path, "cper.bin"), "wb") as f:
+                f.write(data)
+        except OSError as e:
+            print(f"warning: could not archive raw bytes: {e}", file=sys.stderr)
+            path = None
+
+    try:
+        if data[0:4] == b"CPER":
+            header, sections = parse_cper(data)
+        elif looks_like_hest(data):
+            header, sections = parse_hest(data)
+        else:
+            raise ValueError("neither a CPER nor an ACPI generic error status block")
+    except ValueError as e:
+        print(f"cannot decode the region: {e}", file=sys.stderr)
+        if not any(data):
+            print("The region is all zeroes: no error record is present (cleared, or never\n"
+                  "written on this boot).", file=sys.stderr)
+        else:
+            print("raw region:", file=sys.stderr)
+            print(hexdump(data, 256), file=sys.stderr)
+        if path:
+            print(f"raw bytes kept at {path}/cper.bin", file=sys.stderr)
+        return 1
+
+    text = report(bert, header, sections, source, data)
+    print(text)
+    if path:
+        with open(os.path.join(path, "report.txt"), "w") as f:
+            f.write(text + "\n")
+        print(f"\narchived to {path}/ (cper.bin, report.txt)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
