@@ -43,13 +43,20 @@ SECTION_TYPES = {
     "61ec04fc-48e6-d813-25c9-8d73aad475a8": "Platform Memory 2",
 }
 
+# Firmware Error Record Reference payloads start with type/revision bytes and a
+# record identifier GUID. This GUID appears in Windows WHEA as the Intel
+# "SoC Firmware Error Record Type 2".
+FW_RECORD_IDS = {
+    "8f87f311-c998-4d9e-a0c4-6065518c4f6d": "Intel SoC Firmware Error Record Type 2",
+}
+
 PROC_ERR_TYPE = {
     0: "unknown", 1: "cache", 2: "TLB", 3: "bus",
     4: "micro-architectural", 5: "microcode", 6: "external",
 }
 
 HEST_HDR = 20          # generic error status block header
-HEST_ENTRY = 64        # generic error data entry header
+HEST_ENTRY = 72        # generic error data entry header (v3.00: 64 base + 8)
 CPER_HDR = 128
 CPER_SECTION = 72
 
@@ -131,7 +138,7 @@ def parse_hest(buf):
         fru_id = uuid.UUID(bytes_le=buf[off + 28:off + 44])
         fru = buf[off + 44:off + 64].split(b"\0")[0].decode("ascii", "replace")
         body = buf[off + HEST_ENTRY:off + HEST_ENTRY + payload_len]
-        if not payload_len or len(body) != payload_len:
+        if not payload_len or len(body) != payload_len or guid.int == 0:
             break
         sections.append({
             "index": idx, "offset": off + HEST_ENTRY, "length": payload_len,
@@ -236,11 +243,20 @@ def report(bert, header, sections, source, region):
         if "revision" in s:
             add(f"  revision        : 0x{s['revision']:04x}")
             add(f"  validation/flags: {s['validation_bits']} / {s['flags']}")
+        b = s["body"]
+        if s["name"] == "Firmware Error Record Reference" and len(b) >= 32:
+            rtype, rrev = b[0], b[1]
+            rid = uuid.UUID(bytes_le=b[16:32])
+            add(f"  fw record type  : {rtype}")
+            add(f"  fw record rev   : {rrev}")
+            add(f"  fw record id    : {rid}")
+            name = FW_RECORD_IDS.get(str(rid))
+            if name:
+                add(f"  fw record name  : {name}")
         if "fru_id" in s and s["fru_id"].int:
             add(f"  fru id          : {s['fru_id']}")
         if s["fru"]:
             add(f"  fru text        : {s['fru']!r}")
-        b = s["body"]
         if s["guid"] == "dc3ea0b0-a144-4797-b95b-53fa242b6e1d" and len(b) > 16:
             etype = b[2]
             brand = b[16:144].split(b"\0")[0].decode("ascii", "replace").strip()
