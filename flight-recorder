@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""flight-recorder — append platform power/thermal samples to disk, fsynced.
+
+A spontaneous power-off leaves no trace in the journal, no pstore entry and no
+BERT record: the operating system never sees it and the firmware does not
+classify it. What it does leave is the last few seconds of this file, if the
+samples are flushed as they are written.
+
+Each line is one sample:
+
+    ts iso8601 | uptime_s | load1 | pkg_C | bat_V | bat_A | bat_pct |
+    bat_status | ac_online | mem_avail_MB
+
+Usage:
+  sudo flight-recorder                 # 5 s interval, /var/log/flight
+  flight-recorder --dir /tmp/f --interval 1 --count 5
+"""
+
+import os
+import sys
+import time
+
+PW = "/sys/class/power_supply"
+HWMON = "/sys/class/hwmon"
+
+
+def read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def hwmon_temp(chip, attr="temp1_input"):
+    for d in sorted(os.listdir(HWMON)):
+        p = os.path.join(HWMON, d)
+        if read(os.path.join(p, "name")) == chip:
+            v = read(os.path.join(p, attr))
+            return f"{int(v) / 1000:.0f}" if v.isdigit() else "?"
+    return "?"
+
+
+def battery_dir():
+    for d in sorted(os.listdir(PW)):
+        if d.startswith("BAT"):
+            return os.path.join(PW, d)
+    return None
+
+
+def sample():
+    bat = battery_dir()
+    b = (lambda k: read(os.path.join(bat, k), "-")) if bat else (lambda k: "-")
+    ac = "-"
+    for d in sorted(os.listdir(PW)):
+        if d.startswith("AC") or d.startswith("ADP"):
+            ac = read(os.path.join(PW, d, "online"), "-")
+            break
+    mem = {}
+    with open("/proc/meminfo") as f:
+        for line in f:
+            k, _, rest = line.partition(":")
+            mem[k] = rest.split()[0]
+    with open("/proc/uptime") as f:
+        up = f.read().split()[0]
+    load1 = read("/proc/loadavg", "? ? ?").split()[0]
+    return (
+        f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} | {float(up):.0f} | {load1} | "
+        f"{hwmon_temp('coretemp')} | {b('voltage_now')} | {b('current_now')} | "
+        f"{b('capacity')} | {b('status')} | {ac} | {int(mem.get('MemAvailable', 0)) // 1024}"
+    )
+
+
+def main(argv):
+    outdir, interval, count = "/var/log/flight", 5.0, 0
+    for i, a in enumerate(argv):
+        if a == "--dir":
+            outdir = argv[i + 1]
+        elif a == "--interval":
+            interval = float(argv[i + 1])
+        elif a == "--count":
+            count = int(argv[i + 1])
+        elif a in ("-h", "--help"):
+            print(__doc__)
+            return 0
+    os.makedirs(outdir, exist_ok=True)
+    n = 0
+    while True:
+        path = os.path.join(outdir, time.strftime("%Y-%m-%d.log"))
+        try:
+            with open(path, "a") as f:
+                f.write(sample() + "\n")
+                f.flush()
+                os.fsync(f.fileno())     # survive an immediate power cut
+            cutoff = time.time() - 7 * 86400
+            for old in os.listdir(outdir):
+                p = os.path.join(outdir, old)
+                if os.path.getmtime(p) < cutoff:
+                    os.unlink(p)
+        except OSError as e:
+            print(f"flight-recorder: {e}", file=sys.stderr)
+        n += 1
+        if count and n >= count:
+            return 0
+        time.sleep(interval)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

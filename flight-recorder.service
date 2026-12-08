@@ -1,0 +1,16 @@
+[Unit]
+Description=Platform power and thermal flight recorder
+Documentation=https://github.com/go-go-golems/bert
+After=local-fs.target
+Before=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/flight-recorder --dir /var/log/flight --interval 5
+Restart=always
+RestartSec=1
+Nice=19
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target

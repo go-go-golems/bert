@@ -115,6 +115,32 @@ processor machine-check section, no PCIe section, no memory section — so the S
 (SMART: `PASSED`, zero media errors) and the kernel were not what the platform blamed.
 The remaining lever is firmware: BIOS/EC `3.23 → 3.24`.
 
+## Catching a power-off
+
+A spontaneous power-off leaves nothing in the journal, nothing in pstore and no BERT
+record: the OS never sees it and the firmware does not classify it. All that survives is
+whatever reached the disk in the last few seconds. `flight-recorder` writes one fsynced
+sample every five seconds — wall time, uptime, load, package temperature, battery voltage
+and current, charge, status, AC state, available memory — to `/var/log/flight/<date>.log`,
+keeping seven days.
+
+```bash
+sudo install -m 0755 flight-recorder /usr/local/bin/flight-recorder
+sudo install -m 0644 flight-recorder.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now flight-recorder.service
+tail -3 /var/log/flight/$(date +%F).log
+```
+
+A sample line:
+
+```text
+2026-12-08T17:43:16-0500 | 675 | 0.77 | 69 | 17293000 | 1603000 | 82 | Charging | 1 | 60486
+```
+
+Read it after a stop: a collapsing `bat_V` or `bat_A`, or a package temperature spike in
+the last lines, points at the power path rather than at software.
+
 ## Limits
 
 - The vendor payload is not documented publicly. Entry 2's body is a repeating 80-byte
