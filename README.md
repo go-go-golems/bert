@@ -33,12 +33,19 @@ capturing early in every boot archives every future event — including events t
 the machine unable to come back on its own. On a clean boot the region holds no record
 and the unit is a no-op.
 
-Archives are written to `/var/log/bert/<timestamp>/`:
+Archives are written to `/var/log/bert/<timestamp>/`, one directory per boot, so the
+directory listing becomes a timeline of every boot the machine has taken:
 
 ```text
 cper.bin     the raw region, exactly as the firmware wrote it
 report.txt   the decoded report
+no-bert.txt  written instead, when the firmware published no BERT table
 ```
+
+The `no-bert.txt` case is evidence, not an error. Intel/INSYDE firmware publishes the BERT
+table only when it has a boot error to report, so an absent table means the boot carried
+no firmware-level error record — which is exactly what distinguishes a platform-level stop
+from an OS-level freeze.
 
 ## Usage
 

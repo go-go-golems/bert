@@ -332,6 +332,24 @@ def main(argv):
     else:
         try:
             bert = parse_bert_table(open(BERT_TABLE, "rb").read())
+        except FileNotFoundError:
+            # Absence is evidence: the firmware publishes BERT only when it has
+            # a boot error to report. Record that fact for this boot.
+            note = ("no BERT table present\n"
+                    f"checked at {time.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+                    "The firmware publishes the BERT table only when a boot error\n"
+                    "record exists, so this boot carried no firmware-level error.\n")
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+            path = os.path.join(outdir, stamp)
+            try:
+                os.makedirs(path, exist_ok=True)
+                with open(os.path.join(path, "no-bert.txt"), "w") as f:
+                    f.write(note)
+                note += f"noted at {path}/no-bert.txt\n"
+            except OSError as e:
+                note += f"(could not write note: {e})\n"
+            print(note)
+            return 0
         except OSError as e:
             print(f"cannot read {BERT_TABLE}: {e}\nre-run with sudo", file=sys.stderr)
             return 1

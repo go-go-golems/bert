@@ -3,7 +3,6 @@ Description=Capture the ACPI BERT platform error record
 Documentation=man:acpi_bert(5)
 After=local-fs.target
 Before=multi-user.target
-ConditionPathExists=/sys/firmware/acpi/tables/BERT
 
 [Service]
 Type=oneshot
@@ -11,6 +10,8 @@ RemainAfterExit=no
 # The tool exits 1 when the region holds no CPER (the normal case), so a
 # leading '-' keeps that from marking the unit failed.
 ExecStart=-/usr/local/bin/bert-dump --dir /var/log/bert
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
